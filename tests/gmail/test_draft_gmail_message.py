@@ -2248,3 +2248,107 @@ async def test_send_gmail_message_rejects_an_unresolvable_thread_id():
         )
 
     mock_service.users().messages().send.assert_not_called()
+
+
+def _existing_draft_response(thread_id="thread123", **headers):
+    """drafts.get(format='metadata') response for an existing reply draft."""
+    return {
+        "id": "r-draft1",
+        "message": {
+            "id": "msg-draft1",
+            "threadId": thread_id,
+            "payload": {
+                "headers": [
+                    {"name": name.replace("_", "-"), "value": value}
+                    for name, value in headers.items()
+                ]
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_draft_id_updates_in_place_keeping_thread():
+    mock_service = _mock_gmail_service()
+    drafts = mock_service.users.return_value.drafts.return_value
+    drafts.get.return_value.execute.return_value = _existing_draft_response(
+        Subject="Re: Meeting tomorrow",
+        To="recipient@example.com",
+        Cc="cc@example.com",
+        In_Reply_To="<msg2@example.com>",
+        References="<msg1@example.com> <msg2@example.com>",
+    )
+    drafts.update.return_value.execute.return_value = {"id": "r-draft1"}
+
+    result = await _unwrap(draft_gmail_message)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        body="<p>Corrected text.</p>",
+        body_format="html",
+        draft_id="r-draft1",
+        include_signature=False,
+    )
+
+    assert result == "Draft updated! Draft ID: r-draft1"
+    drafts.create.assert_not_called()
+    drafts.get.assert_called_once_with(userId="me", id="r-draft1", format="metadata")
+    update_kwargs = drafts.update.call_args.kwargs
+    assert update_kwargs["id"] == "r-draft1"
+    message_body = update_kwargs["body"]["message"]
+    assert message_body["threadId"] == "thread123"
+    parsed = _parse_raw_message(message_body["raw"])
+    assert parsed["Subject"] == "Re: Meeting tomorrow"
+    assert parsed["To"] == "recipient@example.com"
+    assert parsed["Cc"] == "cc@example.com"
+    assert parsed["In-Reply-To"] == "<msg2@example.com>"
+    assert parsed["References"] == "<msg1@example.com> <msg2@example.com>"
+    raw_text = base64.urlsafe_b64decode(message_body["raw"]).decode(
+        "utf-8", errors="ignore"
+    )
+    assert "Corrected text." in raw_text
+    # The carried reply target is kept, so the thread is not re-read.
+    mock_service.users.return_value.threads.return_value.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_draft_id_explicit_values_override_carried():
+    mock_service = _mock_gmail_service()
+    drafts = mock_service.users.return_value.drafts.return_value
+    drafts.get.return_value.execute.return_value = _existing_draft_response(
+        thread_id=None,
+        Subject="Old subject",
+        To="old@example.com",
+    )
+    drafts.update.return_value.execute.return_value = {"id": "r-draft1"}
+
+    await _unwrap(draft_gmail_message)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        subject="New subject",
+        to="new@example.com",
+        body="Plain body",
+        draft_id="r-draft1",
+        include_signature=False,
+    )
+
+    message_body = drafts.update.call_args.kwargs["body"]["message"]
+    parsed = _parse_raw_message(message_body["raw"])
+    assert parsed["Subject"] == "New subject"
+    assert parsed["To"] == "new@example.com"
+    assert "threadId" not in message_body
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_draft_id_rejects_forward():
+    mock_service = _mock_gmail_service()
+
+    with pytest.raises(UserInputError, match="cannot be combined"):
+        await _unwrap(draft_gmail_message)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            body="note",
+            draft_id="r-draft1",
+            forward_message_id="abc123",
+        )
+
+    mock_service.users.return_value.drafts.return_value.get.assert_not_called()
